@@ -31,6 +31,7 @@ def process_2023_data(csv_file_path: str) -> dict:
     circuit_data = defaultdict(lambda: {
         'circuito_id': '',
         'seccion_nombre': '',
+        'seccionprovincial_id': '',
         'total_votes_2023': 0,
         'lla_votes_2023': 0,
         'parties_count': 0,
@@ -45,6 +46,17 @@ def process_2023_data(csv_file_path: str) -> dict:
 
         circuit_data[circuito_id]['circuito_id'] = circuito_id
         circuit_data[circuito_id]['seccion_nombre'] = row['seccion_nombre']
+        # intentar leer seccionprovincial_id (desde CSV 'seccionprovincial_id')
+        try:
+            sp = row.get('seccionprovincial_id', '')
+            if pd.notna(sp) and str(sp).strip() != '':
+                try:
+                    sp_val = int(float(sp))
+                    circuit_data[circuito_id]['seccionprovincial_id'] = str(sp_val).zfill(2)
+                except Exception:
+                    circuit_data[circuito_id]['seccionprovincial_id'] = str(sp).strip()
+        except Exception:
+            circuit_data[circuito_id]['seccionprovincial_id'] = ''
         circuit_data[circuito_id]['total_votes_2023'] += int(row['votos_cantidad'])
 
         # Verificar votos LLA (JUNTOS POR EL CAMBIO + LA LIBERTAD AVANZA)
@@ -85,6 +97,7 @@ def process_2025_data(json_file_path: str) -> dict:
     circuit_data = defaultdict(lambda: {
         'circuito_id': '',
         'seccion_nombre': '',
+        'seccionprovincial_id': '',
         'total_votes_2025': 0,
         'lla_votes_2025': 0,
         'parties_count': 0,
@@ -103,6 +116,17 @@ def process_2025_data(json_file_path: str) -> dict:
 
         circuit_data[circuito_id]['circuito_id'] = circuito_id
         circuit_data[circuito_id]['seccion_nombre'] = metadata.get('name', '')
+        # secprov en JSON contiene el id de seccion provincial
+        try:
+            sp = metadata.get('secprov', '')
+            if sp is not None and str(sp).strip() != '':
+                try:
+                    sp_val = int(float(sp))
+                    circuit_data[circuito_id]['seccionprovincial_id'] = str(sp_val).zfill(2)
+                except Exception:
+                    circuit_data[circuito_id]['seccionprovincial_id'] = str(sp).strip()
+        except Exception:
+            circuit_data[circuito_id]['seccionprovincial_id'] = ''
 
         # Extraer votos positivos
         valores_positivos = entry.get('valoresTotalizadosPositivos', [])
@@ -171,6 +195,7 @@ def merge_and_calculate_differences(data_2023: dict, data_2025: dict) -> pd.Data
         merged_data.append({
             'circuito_id': circuito_id,
             'seccion_nombre': circuit_2025.get('seccion_nombre', circuit_2023.get('seccion_nombre', '')),
+            'seccionprovincial_id': circuit_2025.get('seccionprovincial_id', circuit_2023.get('seccionprovincial_id', '')),
             'total_votes_2023': total_2023,
             'total_votes_2025': total_2025,
             'lla_votes_2023': lla_2023,
@@ -753,6 +778,146 @@ def create_interactive_quintile_regression_plot(df: pd.DataFrame, output_file: s
     print(f"Gráfico de regresiones por quintil guardado como: {output_file}")
     fig.show()
 
+def create_interactive_regressions_by_seccion(df: pd.DataFrame, output_file: str = 'interactive_regressions_by_seccion.html', top_n: int = 8):
+    """
+    Crear un gráfico Plotly que genera una regresión lineal para cada una de las top N `seccion_nombre`.
+
+    Selecciona las `top_n` secciones con más circuitos en el DataFrame y para cada una traza los
+    puntos (diff_lla_votes vs diff_total_votes) y una línea de regresión.
+    """
+    print(f"Creando gráfico de regresiones por seccion (top {top_n})...")
+
+    plot_df = df[(df['total_votes_2023'] > 0) & (df['lla_votes_2023'] > 0)].copy()
+
+    # Asegurarse de que exista la columna seccionprovincial_id
+    if 'seccionprovincial_id' not in plot_df.columns:
+        print('La columna seccionprovincial_id no está presente en el DataFrame. Ejecuta el procesamiento de datos primero.')
+        return
+
+    # Normalizar ids vacíos
+    plot_df['seccionprovincial_id'] = plot_df['seccionprovincial_id'].fillna('(sin id)')
+
+    # Crear una columna normalizada sin ceros a la izquierda para facilitar matching (e.g., '01' -> '1')
+    def _normalize_id(v):
+        try:
+            s = str(v).strip()
+            if s == '' or s.lower().startswith('sin'):
+                return '(sin id)'
+            # intentar convertir a int para quitar ceros a la izquierda
+            return str(int(float(s)))
+        except Exception:
+            return s
+
+    plot_df['seccionprovincial_id_norm'] = plot_df['seccionprovincial_id'].apply(_normalize_id)
+
+    # Prefer explicitly plotting seccionprovincial_id 1..8 (user request). Keep only those present.
+    desired = [str(i) for i in range(1, 9)]
+    existing = list(plot_df['seccionprovincial_id_norm'].unique())
+    top_sections = [s for s in desired if s in existing]
+
+    # If none of 1..8 are present, fallback to top_n by count
+    if not top_sections:
+        top_sections = plot_df['seccionprovincial_id'].value_counts().nlargest(top_n).index.tolist()
+    if not top_sections:
+        print('No hay secciones válidas para graficar.')
+        return
+
+    colors = px.colors.qualitative.Dark24
+
+    fig = go.Figure()
+
+    # We'll create two traces per section: scatter (points) and regression (line)
+    # Keep a mapping of trace indices for building the dropdown
+    trace_indices = {}
+    for i, section in enumerate(top_sections):
+        # section here corresponds to normalized id (e.g., '1','2',...)
+        sel = plot_df[plot_df['seccionprovincial_id_norm'] == section]
+        color = colors[i % len(colors)]
+
+        scatter_trace = go.Scatter(
+            x=sel['diff_lla_votes'],
+            y=sel['diff_total_votes'],
+            mode='markers',
+            marker=dict(size=8, color=color, line=dict(width=0.8, color='black')),
+            name=f'SecProv {section} (n={len(sel)})',
+            text=[f"ID: {r['circuito_id']}<br>SecciónProv: {r['seccionprovincial_id_norm']}<br>SecciónNombre: {r['seccion_nombre']}<br>ΔLLA: {r['diff_lla_votes']:,}<br>ΔTotal: {r['diff_total_votes']:,}" for _, r in sel.iterrows()],
+            hovertemplate='%{text}<extra></extra>',
+            visible=True
+        )
+
+        # regression line if enough points
+        if len(sel) > 1:
+            X = np.array(sel['diff_lla_votes']).reshape(-1, 1)
+            y = np.array(sel['diff_total_votes'])
+            reg = LinearRegression()
+            reg.fit(X, y)
+
+            xs = np.linspace(sel['diff_lla_votes'].min(), sel['diff_lla_votes'].max(), 100)
+            ys = reg.predict(xs.reshape(-1, 1))
+
+            reg_trace = go.Scatter(
+                x=xs,
+                y=ys,
+                mode='lines',
+                line=dict(color=color, width=3),
+                name=f'SecProv {section} (reg) - slope={reg.coef_[0]:.3f}',
+                hoverinfo='skip',
+                visible=True
+            )
+        else:
+            reg_trace = go.Scatter(x=[], y=[], mode='lines', line=dict(color=color, width=3), name=f'SecProv {section} (reg)', visible=True)
+
+        # add traces and store their indices
+        base_idx = len(fig.data)
+        fig.add_trace(scatter_trace)
+        fig.add_trace(reg_trace)
+    trace_indices[section] = (base_idx, base_idx + 1)
+
+    # Build dropdown buttons: 'All' plus one per seccionprovincial_id
+    buttons = []
+
+    # All button: make every trace visible
+    all_visible = [True] * len(fig.data)
+    buttons.append(dict(
+        label='All',
+        method='update',
+        args=[{'visible': all_visible}, {'title': f'Regresiones por SecciónProv - All (n={len(plot_df)})'}]
+    ))
+
+    # Individual section buttons
+    for section, (s_idx, r_idx) in trace_indices.items():
+        vis = [False] * len(fig.data)
+        vis[s_idx] = True
+        vis[r_idx] = True
+        count_n = plot_df[plot_df['seccionprovincial_id_norm'] == section].shape[0]
+        buttons.append(dict(
+            label=f'SecProv {section}',
+            method='update',
+            args=[{'visible': vis}, {'title': f'Regresiones por SecciónProv - {section} (n={count_n})'}]
+        ))
+
+    fig.update_layout(updatemenus=[dict(active=0, buttons=buttons, x=0.02, xanchor='left', y=1.12, yanchor='top')])
+
+    axis_range = [-15000, 1000]
+    fig.update_layout(
+        title=f'Regresiones por Sección (Top {top_n} por cantidad de circuitos)',
+        xaxis=dict(title='Diferencia de Votos LLA (2025-2023)', range=axis_range, gridcolor='lightgray'),
+        yaxis=dict(title='Diferencia en Votos Totales (2025-2023)', range=axis_range, gridcolor='lightgray'),
+        width=1400,
+        height=900,
+        legend=dict(font=dict(size=12))
+    )
+
+    # Agregar nota y estadísticas rápidas
+    stats_text = (
+        f"Circuitos mostrados: {len(plot_df)} | Top secciones: {', '.join(top_sections)}"
+    )
+    fig.add_annotation(x=0.01, y=0.01, xref='paper', yref='paper', text=stats_text, showarrow=False, font=dict(size=10), bgcolor='white')
+
+    fig.write_html(output_file)
+    print(f"Gráfico de regresiones por seccion guardado como: {output_file}")
+    fig.show()
+
 def main():
     """
     Función principal para procesar datos electorales y crear análisis.
@@ -802,6 +967,10 @@ def main():
     # nuevo: crear gráfico con regresiones por quintil
     output_quintil_reg = 'diferencias_absolutas_quintil_regresiones.html'
     create_interactive_quintile_regression_plot(merged_df, output_quintil_reg)
+
+    # nuevo: crear gráfico con regresiones por seccion (top 8 secciones)
+    output_seccion_reg = 'diferencias_absolutas_regresiones_seccion_top8.html'
+    create_interactive_regressions_by_seccion(merged_df, output_seccion_reg, top_n=8)
 
     # Mostrar circuitos principales por diferencia en votos totales
     print("\n" + "="*80)
